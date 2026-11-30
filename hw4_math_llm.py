@@ -78,7 +78,6 @@ class Paths:
 class Context:
     """Everything a run needs besides the data: passed to the run functions as one object."""
     paths: Paths
-    skill_fmt: dict
     shots: dict
     batch_size: int = 16
     load_in_4bit: bool = False
@@ -123,32 +122,21 @@ def get_val_split(train: pd.DataFrame, paths: Paths, frac: float = 0.2):
     return train[~is_val].reset_index(drop=True), train[is_val].reset_index(drop=True)
 
 
-def skill_formats(train: pd.DataFrame, share: float = 0.9, min_count: int = 3) -> dict:
-    """Skill -> 'frac' / 'dec' / None: the form of non-integer answers in train.
-
-    Only used to format the model's own number (0.5 vs 1/2); it never computes an answer.
-    """
-    out = {}
-    for skill, ans in train.groupby("skill")["answer"]:
-        non_int = ans[~ans.str.fullmatch(r"-?\d+")]
-        fmt = None
-        if len(non_int) >= min_count:
-            if non_int.str.contains("/").mean() >= share:
-                fmt = "frac"
-            elif non_int.str.contains(r"\.").mean() >= share:
-                fmt = "dec"
-        out[skill] = fmt
-    return out
+def answer_format(statement: str) -> str:
+    """Form of a non-integer answer in this dataset: decimal if the statement contains a decimal
+    number (e.g. 11,23), otherwise a fraction a/b (holds for all 160 non-integer answers in train).
+    Only used to write the model's own number (0.5 vs 1/2); it never computes an answer."""
+    return "dec" if re.search(r"\d,\d", statement) else "frac"
 
 
-def data_overview(train, fit, val, test, skill_fmt) -> pd.DataFrame:
+def data_overview(train, fit, val, test) -> pd.DataFrame:
     print(f"train {len(train)} = fit {len(fit)} + val {len(val)} | test {len(test)}")
     tab = pd.DataFrame({
         "title": train.groupby("skill")["skill_title"].first(),
         "fit": fit["skill"].value_counts(),
         "val": val["skill"].value_counts(),
         "test": test["skill"].value_counts(),
-        "answer_format": pd.Series(skill_fmt),
+        "non_int_answers": (~train["answer"].str.fullmatch(r"-?\d+")).groupby(train["skill"]).sum(),
     })
     return tab.fillna({"fit": 0, "val": 0, "test": 0}).astype({"fit": int, "val": int, "test": int})
 
@@ -156,21 +144,21 @@ def data_overview(train, fit, val, test, skill_fmt) -> pd.DataFrame:
 # =============================================================================
 # 2. Prompts
 # =============================================================================
-FORMAT_RULES = ("Десяткові дроби записуй через крапку (17.7), звичайні дроби — у вигляді a/b "
-                "у нескоротному вигляді (9/10). Без одиниць вимірювання.")
+FORMAT_RULES = ("Якщо відповідь неціла: коли в умові є десяткові дроби, запиши її десятковим дробом "
+                "через крапку (17.7), інакше — звичайним нескоротним дробом a/b (9/10). "
+                "Без одиниць вимірювання.")
 
 PROMPTS = {
     "zero_shot": ("Розв'яжи задачу. Не пиши розв'язання — лише один рядок у форматі "
                   "«Відповідь: <число>». {rules}\n\nЗадача: {statement}"),
-    "cot": ("Розв'яжи задачу крок за кроком. Записуй кожну дію окремо; багатоцифрові числа "
-            "додавай, віднімай і множ по розрядах і перевіряй кожне обчислення. В останньому "
-            "рядку напиши «Відповідь: <число>». {rules}\n\nЗадача: {statement}"),
+    "cot": ("Розв'яжи задачу крок за кроком. В останньому рядку напиши «Відповідь: <число>». "
+            "{rules}\n\nЗадача: {statement}"),
     "tool": ("Розв'яжи задачу за допомогою Python. Спочатку коротко (2–4 речення) опиши план "
              "розв'язання, потім напиши один блок коду ```python```, який обчислює відповідь і "
              "записує її у змінну answer. Нічого не виводь через print. Fraction і Decimal уже "
              "імпортовані: для звичайних дробів використовуй Fraction(3, 4), для десяткових — "
-             "Decimal('2.5'); якщо треба округлити — round(x, n). Тип answer має відповідати "
-             "формі відповіді: ціле — int, звичайний дріб — Fraction, десятковий — Decimal."
+             "Decimal('2.5'); якщо треба округлити — round(x, n). Тип answer: ціле число — int; "
+             "неціле — Decimal, якщо в умові є десяткові дроби, інакше Fraction."
              "\n\nЗадача: {statement}"),
 }
 PROMPTS["few_shot"] = PROMPTS["cot"]
@@ -272,11 +260,11 @@ def to_decimal_str(v: Fraction) -> str | None:
     return sign + (digits[:-k] + "." + digits[-k:]).rstrip("0").rstrip(".")
 
 
-def canonical(value: Fraction, kind: str, skill_kind: str | None = None) -> str:
-    """Canonical format: 1220 / 17.7 / 9/10. skill_kind (if known) overrides decimal vs fraction."""
+def canonical(value: Fraction, kind: str, target: str | None = None) -> str:
+    """Canonical format: 1220 / 17.7 / 9/10. target ('dec' / 'frac'), if given, overrides kind."""
     if value.denominator == 1:
         return str(value.numerator)
-    if (skill_kind or kind) == "dec":
+    if (target or kind) == "dec":
         s = to_decimal_str(value)
         if s is not None:
             return s
@@ -466,8 +454,8 @@ def run_generation(spec: RunSpec, df: pd.DataFrame, ctx: Context) -> Path:
     return gen_file
 
 
-def answers_for_outputs(outputs: list[list[str]], strategy: str, skills: list[str], skill_fmt: dict):
-    """For every problem and every sample: (canonical answer, canonical without skill format)."""
+def answers_for_outputs(outputs: list[list[str]], strategy: str, statements: list[str]):
+    """For every problem and every sample: (canonical answer, answer in the model's own format)."""
     flat = [(i, o) for i, outs in enumerate(outputs) for o in outs]
     parsed = [None] * len(flat)
     if STRATEGIES[strategy][0] == "code":
@@ -476,7 +464,7 @@ def answers_for_outputs(outputs: list[list[str]], strategy: str, skills: list[st
     parsed = [p or parse_text_answer(o) for p, (_, o) in zip(parsed, flat)]  # fallback: «Відповідь:»
     res = [[] for _ in outputs]
     for (i, _), p in zip(flat, parsed):
-        res[i].append((canonical(*p, skill_fmt.get(skills[i])), canonical(*p)) if p else (None, None))
+        res[i].append((canonical(*p, answer_format(statements[i])), canonical(*p)) if p else (None, None))
     return res
 
 
@@ -495,7 +483,7 @@ def score_run(spec: RunSpec, df: pd.DataFrame, ctx: Context):
     gens = read_generations(run_dir / "generations.jsonl")
     df = df[df["id"].isin(gens)].reset_index(drop=True)
     outputs = [gens[i] for i in df["id"]]
-    ans = answers_for_outputs(outputs, spec.strategy, df["skill"].tolist(), ctx.skill_fmt)
+    ans = answers_for_outputs(outputs, spec.strategy, df["statement"].tolist())
     preds = pd.DataFrame({
         "id": df["id"], "skill": df["skill"],
         "pred": [majority([a for a, _ in s]) for s in ans],
@@ -511,7 +499,7 @@ def score_run(spec: RunSpec, df: pd.DataFrame, ctx: Context):
             "run": spec.name, "model": spec.model, "strategy": spec.strategy,
             "n_samples": spec.n_samples, "n": len(preds),
             "acc": round(float(preds["correct"].mean()), 4),
-            "acc_no_skill_fmt": round(float((preds["pred_raw"] == preds["gold"]).mean()), 4),
+            "acc_model_fmt": round(float((preds["pred_raw"] == preds["gold"]).mean()), 4),
             "no_answer": round(float(preds["pred"].isna().mean()), 4),
             "avg_output_chars": int(preds["output"].str.len().mean()),
         }
@@ -641,7 +629,7 @@ def build_teacher_data(fit: pd.DataFrame, ctx: Context, run: bool, n_samples: in
         return None
     fit = fit[fit["id"].isin(gens)].reset_index(drop=True)
     outputs = [gens[i] for i in fit["id"]]
-    ans = answers_for_outputs(outputs, "tool", fit["skill"].tolist(), ctx.skill_fmt)
+    ans = answers_for_outputs(outputs, "tool", fit["statement"].tolist())
     rows = []
     for r, outs, a in zip(fit.to_dict("records"), outputs, ans):
         kept, seen = 0, set()
