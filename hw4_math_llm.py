@@ -459,7 +459,8 @@ def answers_for_outputs(outputs: list[list[str]], strategy: str, statements: lis
         results = run_codes([extract_code(o) for _, o in flat])
         parsed = [parse_number(r) if r else None for r in results]
     # fallback: «Відповідь:» or the last number of the text outside code blocks
-    parsed = [p or parse_text_answer(_CODE_RE.sub(" ", o)) for p, (_, o) in zip(parsed, flat)]    res = [[] for _ in outputs]
+    parsed = [p or parse_text_answer(_CODE_RE.sub(" ", o)) for p, (_, o) in zip(parsed, flat)]    
+    res = [[] for _ in outputs]
     for (i, _), p in zip(flat, parsed):
         res[i].append((canonical(*p, answer_format(statements[i])), canonical(*p)) if p else (None, None))
     return res
