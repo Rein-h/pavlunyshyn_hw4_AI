@@ -155,10 +155,8 @@ PROMPTS = {
             "{rules}\n\nЗадача: {statement}"),
     "tool": ("Розв'яжи задачу за допомогою Python. Спочатку коротко (2–4 речення) опиши план "
              "розв'язання, потім напиши один блок коду ```python```, який обчислює відповідь і "
-             "записує її у змінну answer. Нічого не виводь через print. Fraction і Decimal уже "
-             "імпортовані: для звичайних дробів використовуй Fraction(3, 4), для десяткових — "
-             "Decimal('2.5'); якщо треба округлити — round(x, n). Тип answer: ціле число — int; "
-             "неціле — Decimal, якщо в умові є десяткові дроби, інакше Fraction."
+             "записує її у змінну answer. Нічого не виводь через print. Для звичайних дробів "
+             "використовуй Fraction (уже імпортовано); якщо треба округлити — round(x, n)."
              "\n\nЗадача: {statement}"),
 }
 PROMPTS["few_shot"] = PROMPTS["cot"]
@@ -289,12 +287,12 @@ def round(x, ndigits=None):
 CODE_EPILOGUE = '''
 if "answer" in globals():
     _a = answer
+    if isinstance(_a, (float, Decimal)):  # 10.060000000000002 -> 503/50, 3.3333333333 -> 10/3
+        _f = Fraction(_a)
+        _g = _f.limit_denominator(10**6)
+        _a = _g if abs(_g - _f) <= Fraction(1, 10**9) * max(1, abs(_f)) else _f
     if isinstance(_a, Fraction):
         print(_a.numerator if _a.denominator == 1 else f"{_a.numerator}/{_a.denominator}")
-    elif isinstance(_a, Decimal):
-        print(format(_a.normalize(), "f"))
-    elif isinstance(_a, float):
-        print(f"{_a:.10f}".rstrip("0").rstrip("."))
     else:
         print(_a)
 '''
@@ -359,7 +357,6 @@ def load_model(key: str, paths: Paths, load_in_4bit: bool = False):
     unload_model()
     import unsloth  # noqa: F401  (must be imported before transformers)
     from unsloth import FastModel
-
     model, tok = FastModel.from_pretrained(model_name=resolve_model(key, paths),
                                            max_seq_length=MAX_SEQ_LEN, load_in_4bit=load_in_4bit)
     if is_gemma(model):
@@ -461,8 +458,8 @@ def answers_for_outputs(outputs: list[list[str]], strategy: str, statements: lis
     if STRATEGIES[strategy][0] == "code":
         results = run_codes([extract_code(o) for _, o in flat])
         parsed = [parse_number(r) if r else None for r in results]
-    parsed = [p or parse_text_answer(o) for p, (_, o) in zip(parsed, flat)]  # fallback: «Відповідь:»
-    res = [[] for _ in outputs]
+    # fallback: «Відповідь:» or the last number of the text outside code blocks
+    parsed = [p or parse_text_answer(_CODE_RE.sub(" ", o)) for p, (_, o) in zip(parsed, flat)]    res = [[] for _ in outputs]
     for (i, _), p in zip(flat, parsed):
         res[i].append((canonical(*p, answer_format(statements[i])), canonical(*p)) if p else (None, None))
     return res
@@ -527,7 +524,9 @@ def run_or_load(spec: RunSpec, df: pd.DataFrame, ctx: Context, run: bool):
 def summary_table(paths: Paths, split: str = "val") -> pd.DataFrame:
     rows = [json.loads(f.read_text()) for f in sorted(paths.runs.glob(f"{split}__*/metrics.json"))]
     if not rows:
-        return pd.DataFrame()
+        print(f"no saved {split} runs in {paths.runs}")
+        return pd.DataFrame(columns=["run", "model", "strategy", "n_samples", "n", "acc",
+                                     "acc_model_fmt", "no_answer", "avg_output_chars"])
     return pd.DataFrame(rows).sort_values("acc", ascending=False).reset_index(drop=True)
 
 
