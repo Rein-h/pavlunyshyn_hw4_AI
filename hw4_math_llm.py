@@ -155,9 +155,10 @@ PROMPTS = {
             "{rules}\n\nЗадача: {statement}"),
     "tool": ("Розв'яжи задачу за допомогою Python. Спочатку коротко (2–4 речення) опиши план "
              "розв'язання, потім напиши один блок коду ```python```, який обчислює відповідь і "
-             "записує її у змінну answer. Нічого не виводь через print. Для звичайних дробів "
-             "використовуй Fraction (уже імпортовано); якщо треба округлити — round(x, n)."
-             "\n\nЗадача: {statement}"),
+             "записує її у змінну answer. Десяткові дроби пиши в коді через крапку (9.6). "
+             "Fraction використовуй лише для звичайних дробів, наприклад Fraction(3, 4). "
+             "Доступні math (math.gcd, math.lcm, math.sqrt) і round(x, n) для округлення. "
+             "Нічого не виводь через print.\n\nЗадача: {statement}"),
 }
 PROMPTS["few_shot"] = PROMPTS["cot"]
 
@@ -231,14 +232,14 @@ def parse_number(s: str, last: bool = False):
     return _to_number(found[0][2], found[0][3])
 
 
-def parse_text_answer(text: str):
-    """Number after the last «Відповідь:»; otherwise the last number in the text."""
+def parse_text_answer(text: str, last_number: bool = True):
+    """Number after the last «Відповідь:»; otherwise (if last_number) the last number in the text."""
     hits = _ANSWER_RE.findall(text)
     if hits:
         parsed = parse_number(hits[-1].strip().splitlines()[0])
         if parsed:
             return parsed
-    return parse_number(text, last=True)
+    return parse_number(text, last=True) if last_number else None
 
 
 def to_decimal_str(v: Fraction) -> str | None:
@@ -283,11 +284,20 @@ def round(x, ndigits=None):
     if ndigits is None:
         return int(d.quantize(Decimal(1), rounding=ROUND_HALF_UP))
     return d.quantize(Decimal(1).scaleb(-ndigits), rounding=ROUND_HALF_UP)
+
+import fractions as _fractions
+_fractions.gcd = math.gcd  # removed from Python 3.9, models still use it
+_before = set(globals())
 '''
 CODE_EPILOGUE = '''
+if "answer" not in globals():  # the result was stored under another name: take the last new number
+    _new = [k for k in globals() if k not in _before and not k.startswith("_")
+            and isinstance(globals()[k], (int, float, Fraction, Decimal)) and not isinstance(globals()[k], bool)]
+    if _new:
+        answer = globals()[_new[-1]]
 if "answer" in globals():
     _a = answer
-    if isinstance(_a, (float, Decimal)):  # 10.060000000000002 -> 503/50, 3.3333333333 -> 10/3
+    if isinstance(_a, (float, Decimal, Fraction)):  # 10.060000000000002 -> 503/50, 3.3333333333 -> 10/3
         _f = Fraction(_a)
         _g = _f.limit_denominator(10**6)
         _a = _g if abs(_g - _f) <= Fraction(1, 10**9) * max(1, abs(_f)) else _f
@@ -296,6 +306,7 @@ if "answer" in globals():
     else:
         print(_a)
 '''
+
 _CODE_RE = re.compile(r"```(?:python|py)?[ \t]*\n(.*?)```", re.DOTALL)
 _OPEN_CODE_RE = re.compile(r"```(?:python|py)?[ \t]*\n(.*)$", re.DOTALL)
 
@@ -356,6 +367,7 @@ def load_model(key: str, paths: Paths, load_in_4bit: bool = False):
         return _LOADED["model"], _LOADED["tok"]
     unload_model()
     import unsloth  # noqa: F401  (must be imported before transformers)
+
     from unsloth import FastModel
     model, tok = FastModel.from_pretrained(model_name=resolve_model(key, paths),
                                            max_seq_length=MAX_SEQ_LEN, load_in_4bit=load_in_4bit)
@@ -455,11 +467,12 @@ def answers_for_outputs(outputs: list[list[str]], strategy: str, statements: lis
     """For every problem and every sample: (canonical answer, answer in the model's own format)."""
     flat = [(i, o) for i, outs in enumerate(outputs) for o in outs]
     parsed = [None] * len(flat)
-    if STRATEGIES[strategy][0] == "code":
+    is_code = STRATEGIES[strategy][0] == "code"
+    if is_code:
         results = run_codes([extract_code(o) for _, o in flat])
         parsed = [parse_number(r) if r else None for r in results]
-    # fallback: «Відповідь:» or the last number of the text outside code blocks
-    parsed = [p or parse_text_answer(_CODE_RE.sub(" ", o)) for p, (_, o) in zip(parsed, flat)]    
+    # fallback: «Відповідь:»; for text strategies also the last number of the text
+    parsed = [p or parse_text_answer(o, last_number=not is_code) for p, (_, o) in zip(parsed, flat)]
     res = [[] for _ in outputs]
     for (i, _), p in zip(flat, parsed):
         res[i].append((canonical(*p, answer_format(statements[i])), canonical(*p)) if p else (None, None))
