@@ -7,7 +7,7 @@ date: 2026-12-13
 
 ## Data and validation
 
-I held out 20% of `train.csv`, stratified by skill (seed 42): 306 problems for validation and 1220 for training (the fit part). All comparisons below use these 306 problems.
+20% of `train.csv` were held, stratified by skill (seed 42): 306 problems for validation and 1220 for training (the fit part). All comparisons below use these 306 problems.
 
 Non-integer answers occur in only 4 skills (D-ADD, D-SUB, D-MUL10, F-MIXED), and all 160 such answers in train follow one rule: if the statement contains a decimal number, the answer is a decimal; otherwise it is a fraction `a/b`. For example, `207 : 10` has the answer `207/10`, while `7,154 : 1000` has `0.007154` (problem statements use a decimal comma, as in Ukrainian). The rule only changes notation; it computes nothing. In the tables, `acc` uses the rule and `acc_model_fmt` keeps the form the model chose. For tool runs the code executor turns every non-integer result into a fraction, so there `acc_model_fmt` shows the accuracy that would result if all non-integer answers were written as `a/b`.
 
@@ -19,9 +19,9 @@ Everything ran in Google Colab on a T4 with Unsloth. The T4 does not support bfl
 
 For both models I compared three strategies: zero-shot (only the line "Відповідь: …", i.e. "Answer: …"), CoT (step-by-step solution ending with "Відповідь: …") and tool, where the model writes a short plan and a code block that stores the result in `answer`. The code runs in a separate process. Results are in Table A1: Gemma scored 66.3 / 86.9 / 89.2% and MamayLM 69.3 / 84.6 / 79.7% (zero-shot / CoT / tool).
 
-MamayLM with CoT is close to the organizers' result (84.6% vs 84.3%). Gemma with tool is the best setup without fine-tuning. MamayLM is worse with tool than with CoT; among other things, it writes decimal numbers in code incorrectly (see error analysis). The format rule added 1.3 percentage points to zero-shot and CoT for both models.
+MamayLM with CoT is close to the reference result (84.6% vs 84.3%). Gemma with tool is the best setup without fine-tuning. MamayLM is worse with tool than with CoT; among other things, it writes decimal numbers in code incorrectly (see error analysis). The format rule added 1.3 percentage points to zero-shot and CoT for both models.
 
-Iterations that shaped the final pipeline:
+**Iterations:**
 
 1. The first CoT prompt asked the model to add and subtract digit by digit. MamayLM subtracted the integer and fractional parts separately, e.g. `23,15 − 16,6` became `7,9`. Accuracy was 69.3%, the same as zero-shot. Without this instruction it rose to 84.6%.
 2. The first tool prompt required the type of `answer` to match the answer form (`int`, `Decimal` or `Fraction`). MamayLM used `Decimal` even for integers and called `Decimal.is_integer()`, which does not exist. Result: 69.6%.
@@ -37,7 +37,7 @@ Per-skill accuracy for all runs is in Fig. A1. I analyzed the 62 errors of Mamay
 
 ## Fine-tuning
 
-I fine-tuned Gemma by distillation from Qwen3-4B (97.5% accuracy according to the organizers). In non-thinking mode (temperature 0.7, top_p 0.8, top_k 20), Qwen3 attempted the 1220 fit problems with the same tool prompt, 4 samples per problem. A solution was kept if its executed code gave the correct answer, with up to two different solutions per problem. This gave 2218 solutions for 1215 of the 1220 problems. Qwen3 never saw validation problems.
+Gemma was fine-tuned by distillation from Qwen3-4B (97.5% accuracy from references). In non-thinking mode (temperature 0.7, top_p 0.8, top_k 20), Qwen3 attempted the 1220 fit problems with the same tool prompt, 4 samples per problem. A solution was kept if its executed code gave the correct answer, with up to two different solutions per problem. This gave 2218 solutions for 1215 of the 1220 problems. Qwen3 never saw validation problems.
 
 On this data I trained a LoRA adapter for Gemma-3-4B (QLoRA with Unsloth and TRL `SFTTrainer`, loss on the response only; hyperparameters in Table A3).
 
@@ -82,5 +82,7 @@ With the same tool prompt, the fine-tuned model reached 100% on validation (89.2
 | Effective batch | 16 (2 × 8 gradient accumulation) |
 | Trainable parameters | 29.8M (0.69%) |
 | Training data | 2218 verified Qwen3-4B solutions for 1215 fit problems |
+
+**Fig. A1.**  Per-skill validation accuracy
 
 ![Fig. A1. Per-skill validation accuracy](images/per_skill_val.png)
